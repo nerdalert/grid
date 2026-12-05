@@ -1524,8 +1524,8 @@ impl<'snap> Sites<'snap> {
 /// accept new work is an eligibility boundary. Within that group, choose a
 /// pressure tier before affinity, keeping entirely missing telemetry as
 /// fallback. Spread observed room by pressure. Unknown capacity uses
-/// mean-known weights. Queue-only and saturated tiers retain least-queue
-/// routing.
+/// mean-known weights. Measured, fully backlogged saturation spreads by capacity and pressure;
+/// queue-only tiers retain least-queue routing.
 #[expect(
     clippy::too_many_arguments,
     reason = "the request path passes its inputs directly rather than build a struct per request"
@@ -1583,13 +1583,16 @@ pub(crate) fn select_spread<'snap>(
     let spread = eligible.iter().all(|(candidate, ..)| has_room(candidate));
     let kept = narrowed(&eligible, narrow);
     let pressure_known = kept.iter().all(|(candidate, ..)| candidate.rho.is_some());
-    let pool = if !spread || kept.iter().all(|(candidate, ..)| candidate.rho.is_none()) {
+    // In a fully backlogged tier, keep capacity in the draw and use pressure
+    // as feedback instead of sending the whole poll interval to one site.
+    let backlogged = !spread && pressure_known && kept.iter().all(|(candidate, ..)| candidate.backlog == Some(true));
+    let pool = if !backlogged && (!spread || kept.iter().all(|(candidate, ..)| candidate.rho.is_none())) {
         let best = kept.iter().map(|(.., score)| score).fold(f64::INFINITY, f64::min);
         Sites::gather(kept.iter().filter(|(.., score)| score.total_cmp(&best).is_eq()))
     } else {
         kept
     };
-    select(&pool, spread && pressure_known, turn).map(|chosen| Pick::new(chosen, all_silent))
+    select(&pool, spread && pressure_known, backlogged, turn).map(|chosen| Pick::new(chosen, all_silent))
 }
 
 /// Keep queued but unsaturated sites ahead of saturated sites, then retain the not-full fallback.
@@ -1650,8 +1653,8 @@ where
         })
 }
 
-/// Spread observed room by pressure. Otherwise draw by capacity, with mean weights for unknowns.
-fn select<'snap>(sites: &Sites<'snap>, spread: bool, turn: usize) -> Option<Site<'snap>> {
+/// Draw by capacity, discounted by pressure in a backlogged tier, or spread by available headroom.
+fn select<'snap>(sites: &Sites<'snap>, spread: bool, backlogged: bool, turn: usize) -> Option<Site<'snap>> {
     // Registered once; counting an arm is one atomic add on the request path.
     static SELECTIONS: LazyLock<[metrics::Counter; 4]> = LazyLock::new(|| {
         ["by_capacity", "lone", "between_two", "two_choices"]
@@ -1664,7 +1667,12 @@ fn select<'snap>(sites: &Sites<'snap>, spread: bool, turn: usize) -> Option<Site
     let unpublished = mean_capacity(sites);
     match arm {
         0 => weighted(sites, unit(turn, SALTS.0), None, |candidate| {
-            candidate.capacity.unwrap_or(unpublished) * f64::from(candidate.weight)
+            let capacity = candidate.capacity.unwrap_or(unpublished) * f64::from(candidate.weight);
+            if backlogged {
+                capacity / (1.0 + candidate.rho.unwrap_or(0.0)).powi(2)
+            } else {
+                capacity
+            }
         }),
         1 => sites.get(0),
         2 => Some(between_two(sites.get(0)?, sites.get(1)?, turn, unpublished)),
@@ -3184,6 +3192,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn fully_backlogged_overflow_keeps_unequal_capacity_shares() {
+        let mut snapshot = loaded(&[("a", Some(30.0), Some(30.0)), ("b", Some(10.0), Some(10.0))]);
+        for candidate in &mut snapshot.candidates {
+            candidate.rho = Some(1.0);
+            candidate.backlog = Some(true);
+        }
+        let taken = shares(&snapshot, 4_000, &KeepAll);
+        assert!(
+            (2_700..=3_300).contains(&taken["a"]),
+            "equal pressure retains the 3:1 capacity ratio under overload: {taken:?}"
+        );
+    }
+
+    #[test]
     fn sites_with_equal_ceilings_and_equal_load_are_drawn_evenly() {
         let snapshot = loaded(&[
             ("a", Some(50.0), Some(100.0)),
@@ -3222,6 +3244,61 @@ pub(crate) mod tests {
                 *kept = !self.all && &*site.candidate.site == "b" && site.candidate.rho.unwrap_or(0.0) < 1.0;
             }
         }
+    }
+
+    /// Keeps one named site after the tier has been selected.
+    struct OnlySite(&'static str);
+
+    impl Narrow for OnlySite {
+        fn keep(&self, sites: &[SiteView<'_>], keep: &mut [bool]) {
+            for (site, kept) in sites.iter().zip(keep) {
+                *kept = site.candidate.site.as_ref() == self.0;
+            }
+        }
+    }
+
+    #[test]
+    fn fully_backlogged_draw_keeps_regional_and_affinity_narrowing() {
+        let mut snapshot = loaded(&[
+            ("a", Some(30.0), Some(30.0)),
+            ("b", Some(40.0), Some(40.0)),
+            ("c", Some(50.0), Some(50.0)),
+        ]);
+        for candidate in &mut snapshot.candidates {
+            candidate.rho = Some(1.0);
+            candidate.backlog = Some(true);
+        }
+
+        for turn in 0..500 {
+            let chosen = select_spread(
+                &snapshot,
+                CapabilityKind::InferenceModel,
+                "llama",
+                turn,
+                |_| true,
+                &OnlySite("b"),
+            )
+            .unwrap();
+            assert_eq!(chosen.candidate.site.as_ref(), "b", "affinity retains its site");
+        }
+
+        let regional: BTreeSet<_> = (0..1_000)
+            .map(|turn| {
+                select_spread(
+                    &snapshot,
+                    CapabilityKind::InferenceModel,
+                    "llama",
+                    turn,
+                    |candidate| candidate.site.as_ref() != "a",
+                    &KeepAll,
+                )
+                .unwrap()
+                .candidate
+                .site
+                .to_string()
+            })
+            .collect();
+        assert_eq!(regional, BTreeSet::from(["b".to_owned(), "c".to_owned()]));
     }
 
     #[test]
@@ -3609,7 +3686,7 @@ pub(crate) mod tests {
             );
             let heavier = (0..10_000)
                 .filter(|turn| {
-                    select(&sites, false, *turn).is_some_and(|(candidate, ..)| candidate.site.as_ref() == "a")
+                    select(&sites, false, false, *turn).is_some_and(|(candidate, ..)| candidate.site.as_ref() == "a")
                 })
                 .count();
             assert!(

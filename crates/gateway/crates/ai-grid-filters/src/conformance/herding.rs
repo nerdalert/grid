@@ -70,6 +70,8 @@ struct Scenario {
     /// How long every site idles before requests arrive; zero starts with a burst onto sites the
     /// teaching sample still reads as full.
     idle_ms: i64,
+    /// Requests waiting at every site when the run starts.
+    initial_waiting: usize,
     /// What the sites publish.
     publish: Publish,
     /// The second site's slots from 40 s on, when it loses capacity.
@@ -82,8 +84,18 @@ impl Scenario {
         Self {
             arriving,
             idle_ms: IDLE_MS,
+            initial_waiting: 0,
             publish,
             cut_to: None,
+        }
+    }
+
+    /// Steady overload with every site's full capacity already serving equal waiting work.
+    fn already_overloaded(arriving: usize, publish: Publish, initial_waiting: usize) -> Self {
+        Self {
+            idle_ms: 0,
+            initial_waiting,
+            ..Self::steady(arriving, publish)
         }
     }
 
@@ -98,20 +110,45 @@ impl Scenario {
     /// The most requests waiting at any one site over [`PHASES`] starting points.
     fn peak_waiting(&self, sites: &[SiteSpec]) -> usize {
         (0..PHASES)
-            .map(|phase| self.run(sites, phase * 7_919))
+            .map(|phase| self.run(sites, phase * 7_919).peak_queue)
             .max()
             .unwrap_or(0)
     }
 
-    /// The most requests waiting at any one site, after [`WARM_UP_MS`], while requests are routed
+    /// Peak queue and peak excess above the mean queue, after [`WARM_UP_MS`], with requests routed
     /// between `sites` by the real selection over snapshots [`POLL_MS`] apart, the first request
     /// being turn `first_turn`.
-    fn run(&self, sites: &[SiteSpec], first_turn: usize) -> usize {
+    fn run(&self, sites: &[SiteSpec], first_turn: usize) -> RunStats {
         let mut grid = Harness::new(HORIZON_MS);
         // Teach every ceiling with one sample holding its slots and nothing waiting.
         let mut snapshot = grid.refresh(sites, NOW_MS, |site| site.capacity, 0.0);
         let mut serving: Vec<Serving> = sites.iter().map(|_| Serving::default()).collect();
-        let (mut turn, mut peak) = (first_turn, 0_usize);
+        if self.initial_waiting > 0 {
+            for (index, site) in serving.iter_mut().enumerate() {
+                site.running.extend((0..self.slots(index, 0)).map(|_| NOW_MS + SERVICE_MS));
+                site.waiting = self.initial_waiting;
+            }
+            for (spec, site) in sites.iter().zip(&serving) {
+                // The load store folds same-source samples within 1 ms.
+                self.publish(&grid, spec, site, NOW_MS + 2);
+            }
+            snapshot = grid.order(sites, NOW_MS + 2);
+            assert_eq!(snapshot.candidates.len(), sites.len(), "the fixture includes every site");
+            assert!(
+                snapshot.candidates.iter().all(|candidate| {
+                    candidate.rho.is_some_and(|rho| rho >= 1.0) && candidate.backlog == Some(true)
+                }),
+                "the initial snapshot must show every site saturated and backlogged: {:?}",
+                snapshot
+                    .candidates
+                    .iter()
+                    .map(|candidate| (&candidate.site, candidate.rho, candidate.backlog))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let (mut turn, mut peak_queue, mut peak_excess) = (first_turn, 0_usize, 0_usize);
+        let (mut fallback_windows, mut fallback_misses) = (0_usize, 0_usize);
+        let mut fallback_target = None;
         for step in 1..=DURATION_MS / STEP_MS {
             let since_start = step * STEP_MS;
             let at = NOW_MS + since_start;
@@ -131,6 +168,8 @@ impl Scenario {
             }
             if since_start % POLL_MS == 0 {
                 snapshot = grid.order(sites, at);
+                fallback_target = single_backlogged_available_site(&snapshot);
+                fallback_windows += usize::from(fallback_target.is_some());
             }
             let arriving = if since_start < self.idle_ms { 0 } else { self.arriving };
             for _ in 0..arriving {
@@ -144,6 +183,12 @@ impl Scenario {
                     &KeepAll,
                 )
                 .expect("a site is chosen");
+                if fallback_target
+                    .as_deref()
+                    .is_some_and(|target| target != chosen.candidate.site.as_ref())
+                {
+                    fallback_misses += 1;
+                }
                 let index = sites
                     .iter()
                     .position(|spec| *spec.site == *chosen.candidate.site)
@@ -157,10 +202,18 @@ impl Scenario {
                 }
             }
             if since_start >= WARM_UP_MS {
-                peak = peak.max(serving.iter().map(|site| site.waiting).max().unwrap_or(0));
+                let longest = serving.iter().map(|site| site.waiting).max().unwrap_or(0);
+                let total: usize = serving.iter().map(|site| site.waiting).sum();
+                peak_queue = peak_queue.max(longest);
+                peak_excess = peak_excess.max(longest - total / serving.len());
             }
         }
-        peak
+        RunStats {
+            peak_queue,
+            peak_excess,
+            fallback_windows,
+            fallback_misses,
+        }
     }
 
     /// Publish what `site` holds at `at_ms`, as [`Publish`] says.
@@ -190,6 +243,36 @@ impl Scenario {
                 }
             },
         }
+    }
+}
+
+/// Statistics collected from one closed-loop run.
+#[derive(Debug)]
+struct RunStats {
+    peak_queue: usize,
+    peak_excess: usize,
+    fallback_windows: usize,
+    fallback_misses: usize,
+}
+
+/// A lone backlogged candidate with capacity left that the existing overflow tier must keep.
+fn single_backlogged_available_site(snapshot: &crate::snapshot::RouteSnapshot) -> Option<String> {
+    let available = snapshot
+        .candidates
+        .iter()
+        .filter(|candidate| {
+            candidate.full != Some(true)
+                && candidate.rho.is_none_or(|rho| rho < 1.0)
+                && (candidate.rho.is_some() || candidate.backlog.is_some())
+        })
+        .collect::<Vec<_>>();
+    let room = available
+        .iter()
+        .any(|candidate| candidate.backlog != Some(true));
+    if !room && available.len() == 1 && available[0].backlog == Some(true) {
+        available.first().map(|candidate| candidate.site.to_string())
+    } else {
+        None
     }
 }
 
@@ -283,4 +366,30 @@ fn a_site_that_loses_three_quarters_of_its_slots_is_shed() {
         peak <= SLOTS * 3 / 2,
         "a queue of {peak} at the cut site is the pick failing to move away from it"
     );
+}
+
+#[test]
+fn overload_keeps_the_longest_queue_within_one_poll_of_the_mean() {
+    let sites = equal(&["a", "b", "c"]);
+    let scenario = Scenario::already_overloaded(7, KV_BINDS, 80);
+    let bound = SLOTS * usize::try_from(POLL_MS / SERVICE_MS).unwrap_or_default();
+    let results: Vec<_> = (0..PHASES).map(|phase| scenario.run(&sites, phase * 7_919)).collect();
+    let failures: Vec<_> = results
+        .iter()
+        .enumerate()
+        .filter(|(_, result)| result.peak_excess > bound)
+        .map(|(phase, result)| (phase, result.peak_queue, result.peak_excess))
+        .collect();
+    assert!(failures.is_empty(), "overloaded phases (phase, peak queue, peak excess): {results:?}; bound: {bound}");
+}
+
+#[test]
+fn idle_to_overload_preserves_the_existing_single_site_fallback() {
+    let sites = equal(&["a", "b", "c"]);
+    let scenario = Scenario::steady(7, KV_BINDS);
+    let results: Vec<_> = (0..PHASES).map(|phase| scenario.run(&sites, phase * 7_919)).collect();
+    let windows = results.iter().map(|result| result.fallback_windows).sum::<usize>();
+    let misses = results.iter().map(|result| result.fallback_misses).sum::<usize>();
+    assert!(windows > 0, "the idle-to-overload run never reached a lone backlogged site with room: {results:?}");
+    assert_eq!(misses, 0, "the existing fallback must keep routing to its only available site: {results:?}");
 }
